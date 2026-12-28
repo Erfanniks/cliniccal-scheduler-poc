@@ -6,7 +6,7 @@ Sections:
   3. Fake email provider
   4. Logging
   5. Job lock
-  6. Invoice job
+  6. Invoice job (safe version and unsafe version)
 """
 import sqlite3
 import sys
@@ -302,6 +302,27 @@ def run_job(db_path=DB_PATH, timeout_after=None, use_lock=True,
     finally:
         if use_lock:
             release_lock(conn, run_id)
+
+
+def run_job_unsafe(db_path=DB_PATH, barrier=None):
+    """DO NOT USE. Shows the bug: read first, update later.
+
+    Between the SELECT and the UPDATE another run can read the same
+    invoices, and then both send them.
+    """
+    run_id = new_run_id()
+    conn = connect(db_path)
+    rows = conn.execute("SELECT id FROM invoices WHERE status = 'ready'").fetchall()
+
+    if barrier is not None:
+        # Tests only: wait until both runs have read the list, so the
+        # bad timing happens every time instead of only sometimes.
+        barrier.wait()
+
+    for (invoice_id,) in rows:
+        send_email(conn, invoice_id)
+        conn.execute("UPDATE invoices SET status = 'sent' WHERE id = ?", (invoice_id,))
+    log(run_id, f"unsafe run sent {len(rows)}")
 
 
 # ---------------------------------------------------------------
