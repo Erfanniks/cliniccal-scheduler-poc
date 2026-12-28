@@ -3,9 +3,11 @@
 Sections:
   1. Cron check
   2. Database
+  3. Fake email provider
 """
 import sqlite3
 import sys
+import time
 
 # The scheduler command that must be in the cron file.
 # If it is missing, none of the 14 jobs ever start.
@@ -85,6 +87,14 @@ def create_tables(conn):
             finished_at REAL NOT NULL
         )
     """)
+    # The fake email provider's own records (see section 3).
+    # No UNIQUE on invoice_id, so we can see it if one is sent twice.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS provider_sent (
+            invoice_id INTEGER NOT NULL,
+            sent_at    REAL NOT NULL
+        )
+    """)
 
 
 def seed_invoices(conn, count):
@@ -101,6 +111,44 @@ def count_by_status(conn):
     """Return how many invoices are in each status, e.g. {"ready": 378}."""
     rows = conn.execute(
         "SELECT status, COUNT(*) FROM invoices GROUP BY status"
+    ).fetchall()
+    return dict(rows)
+
+
+# ---------------------------------------------------------------
+# 3. FAKE EMAIL PROVIDER
+# Stands in for the real email API. It saves every email it sends,
+# so we can count duplicates and ask "did invoice X go out?".
+# It uses the same SQLite file so that all processes see it.
+# ---------------------------------------------------------------
+
+def send_email(conn, invoice_id, timeout_after=None):
+    # timeout_after=N: the provider has a problem after N emails,
+    # like the email provider on 8 October.
+    if timeout_after is not None:
+        total = conn.execute("SELECT COUNT(*) FROM provider_sent").fetchone()[0]
+        if total >= timeout_after:
+            raise TimeoutError("email provider timed out")
+
+    time.sleep(0.001)  # pretend this is a network call
+    conn.execute(
+        "INSERT INTO provider_sent (invoice_id, sent_at) VALUES (?, ?)",
+        (invoice_id, time.time()),
+    )
+
+
+def was_sent(conn, invoice_id):
+    """Ask the provider if it sent this invoice. Used by reconciliation."""
+    row = conn.execute(
+        "SELECT 1 FROM provider_sent WHERE invoice_id = ?", (invoice_id,)
+    ).fetchone()
+    return row is not None
+
+
+def send_counts(conn):
+    """Return {invoice_id: number of times sent}. Used to find duplicates."""
+    rows = conn.execute(
+        "SELECT invoice_id, COUNT(*) FROM provider_sent GROUP BY invoice_id"
     ).fetchall()
     return dict(rows)
 
