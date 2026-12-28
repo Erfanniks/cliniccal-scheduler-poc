@@ -9,6 +9,7 @@ Sections:
   6. Invoice job (safe version and unsafe version)
   7. Reconciliation
   8. Monitor
+  9. Demo and command line
 """
 import os
 import sqlite3
@@ -402,8 +403,34 @@ def print_monitor(conn):
 
 
 # ---------------------------------------------------------------
-# COMMAND LINE
+# 9. DEMO AND COMMAND LINE
 # ---------------------------------------------------------------
+
+def demo():
+    """Replay 8 October: timeout after 48 of 378 invoices, then recovery."""
+    # Start from an empty database (WAL mode also makes -wal and -shm files).
+    for path in (DB_PATH, DB_PATH + "-wal", DB_PATH + "-shm"):
+        if os.path.exists(path):
+            os.remove(path)
+    conn = connect()
+    create_tables(conn)
+    seed_invoices(conn, 378)
+
+    print("\n== 8 October: 378 invoices, provider times out after 48 ==")
+    run_job(timeout_after=48)
+    print("invoices:", count_by_status(conn))
+    print_monitor(conn)
+
+    print("\n== Next run: provider works again ==")
+    run_job()
+    print("invoices:", count_by_status(conn))
+    print_monitor(conn)
+
+    counts = send_counts(conn)
+    duplicates = sum(1 for c in counts.values() if c > 1)
+    print(f"\nemails sent: {sum(counts.values())}, "
+          f"invoices sent more than once: {duplicates}")
+
 
 def main():
     if len(sys.argv) < 2:
@@ -411,6 +438,7 @@ def main():
         print("       python cliniccal.py setup <number of invoices>")
         print("       python cliniccal.py run")
         print("       python cliniccal.py monitor")
+        print("       python cliniccal.py demo")
         sys.exit(2)
 
     command = sys.argv[1]
@@ -442,6 +470,9 @@ def main():
         create_tables(conn)
         if print_monitor(conn):
             sys.exit(1)
+
+    if command == "demo":
+        demo()
 
 
 if __name__ == "__main__":
