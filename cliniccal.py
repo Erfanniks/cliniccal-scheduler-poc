@@ -6,6 +6,7 @@ Sections:
   3. Fake email provider
   4. Logging
   5. Job lock
+  6. Invoice job
 """
 import sqlite3
 import sys
@@ -61,7 +62,13 @@ def connect(path=DB_PATH):
     # instead of failing straight away with "database is locked".
     # isolation_level=None: every statement is saved right away,
     # unless we start a transaction ourselves with BEGIN.
-    return sqlite3.connect(path, timeout=10, isolation_level=None)
+    conn = sqlite3.connect(path, timeout=10, isolation_level=None)
+    # WAL mode: readers don't block the writer, and with
+    # synchronous=NORMAL a commit doesn't wait for the disk each time.
+    # Without this, every small commit is slow on a real disk.
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    return conn
 
 
 def create_tables(conn):
@@ -212,6 +219,92 @@ def release_lock(conn, run_id):
 
 
 # ---------------------------------------------------------------
+# 6. INVOICE JOB
+# ---------------------------------------------------------------
+
+def claim_next_invoice(conn, run_id):
+    """Move one invoice from "ready" to "sending". Return its ID, or None."""
+    while True:
+        row = conn.execute(
+            "SELECT id FROM invoices WHERE status = 'ready' ORDER BY id LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None  # nothing left to send
+        invoice_id = row[0]
+
+        # This UPDATE is the claim. "AND status = 'ready'" means it only
+        # works if nobody took the invoice since our SELECT. The database
+        # runs the check and the change as one step.
+        cursor = conn.execute(
+            "UPDATE invoices SET status = 'sending', claimed_by = ?, claimed_at = ? "
+            "WHERE id = ? AND status = 'ready'",
+            (run_id, time.time(), invoice_id),
+        )
+        if cursor.rowcount == 1:
+            return invoice_id  # we won this invoice
+        # rowcount 0: another run took it first. Try the next one.
+
+
+def mark_sent(conn, invoice_id):
+    conn.execute("UPDATE invoices SET status = 'sent' WHERE id = ?", (invoice_id,))
+
+
+def count_waiting(conn):
+    return conn.execute(
+        "SELECT COUNT(*) FROM invoices WHERE status IN ('ready', 'sending')"
+    ).fetchone()[0]
+
+
+def run_job(db_path=DB_PATH, timeout_after=None, use_lock=True,
+            lease_seconds=LEASE_SECONDS, barrier=None):
+    """Send all ready invoices. Return "success", "failed" or "skipped".
+
+    The last two arguments are only for tests:
+    use_lock=False tests the claim without the lock,
+    barrier makes two processes start at the same moment.
+    """
+    run_id = new_run_id()
+    conn = connect(db_path)
+    if barrier is not None:
+        barrier.wait()
+
+    if use_lock and not acquire_lock(conn, run_id, lease_seconds):
+        log(run_id, "another run holds the lock, skipping")
+        return "skipped"
+
+    try:
+        log(run_id, "started")
+        sent = 0
+        while True:
+            invoice_id = claim_next_invoice(conn, run_id)
+            if invoice_id is None:
+                break
+            try:
+                send_email(conn, invoice_id, timeout_after)
+            except TimeoutError:
+                # We don't know if this email went out, so we leave it in
+                # "sending". Reconciliation will ask the provider later.
+                log(run_id, f"provider timeout on invoice {invoice_id}, stopping")
+                break
+            mark_sent(conn, invoice_id)
+            sent += 1
+
+        # Report "failed" if anything is left, so the monitor can alert.
+        waiting = count_waiting(conn)
+        status = "success" if waiting == 0 else "failed"
+        conn.execute(
+            "INSERT INTO job_runs (run_id, status, sent, waiting, finished_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (run_id, status, sent, waiting, time.time()),
+        )
+        log(run_id, f"finished status={status} sent={sent} waiting={waiting}")
+        return status
+    finally:
+        if use_lock:
+            release_lock(conn, run_id)
+
+
+# ---------------------------------------------------------------
 # COMMAND LINE
 # ---------------------------------------------------------------
 
@@ -219,6 +312,7 @@ def main():
     if len(sys.argv) < 2:
         print("usage: python cliniccal.py check-cron <cron file>")
         print("       python cliniccal.py setup <number of invoices>")
+        print("       python cliniccal.py run")
         sys.exit(2)
 
     command = sys.argv[1]
@@ -238,6 +332,12 @@ def main():
         create_tables(conn)
         seed_invoices(conn, count)
         print(f"Created {DB_PATH}: {count_by_status(conn)}")
+
+    if command == "run":
+        conn = connect()
+        create_tables(conn)
+        if run_job() == "failed":
+            sys.exit(1)
 
 
 if __name__ == "__main__":
