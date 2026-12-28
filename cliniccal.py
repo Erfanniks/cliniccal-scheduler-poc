@@ -4,10 +4,12 @@ Sections:
   1. Cron check
   2. Database
   3. Fake email provider
+  4. Logging
 """
 import sqlite3
 import sys
 import time
+import uuid
 
 # The scheduler command that must be in the cron file.
 # If it is missing, none of the 14 jobs ever start.
@@ -151,6 +153,22 @@ def send_counts(conn):
         "SELECT invoice_id, COUNT(*) FROM provider_sent GROUP BY invoice_id"
     ).fetchall()
     return dict(rows)
+
+
+# ---------------------------------------------------------------
+# 4. LOGGING
+# Every line has the run ID, so we can follow one run even when
+# two run at the same time. We only log IDs and counts, never
+# names or email addresses (no personal data in logs).
+# ---------------------------------------------------------------
+
+def new_run_id():
+    return uuid.uuid4().hex[:8]
+
+
+def log(run_id, message):
+    # flush=True so lines show up straight away, even from child processes.
+    print(f"{time.strftime('%H:%M:%S')} run={run_id} {message}", flush=True)
 
 
 # ---------------------------------------------------------------
