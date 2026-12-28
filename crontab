@@ -1,0 +1,3 @@
+# ClinicCal scheduler server
+# Laravel runs every minute and decides itself which of the 14 jobs are due.
+* * * * * cd /var/www/cliniccal && php artisan schedule:run >> /dev/null 2>&1
