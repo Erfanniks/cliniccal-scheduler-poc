@@ -8,6 +8,7 @@ Sections:
   5. Job lock
   6. Invoice job (safe version and unsafe version)
   7. Reconciliation
+  8. Monitor
 """
 import os
 import sqlite3
@@ -25,6 +26,9 @@ JOB_NAME = "send-invoices"
 # How long a run may hold the lock. If a run crashes, the lock is
 # free again after this. It must be longer than a normal run.
 LEASE_SECONDS = 60
+
+# Invoices go out every night, so we expect a success at least once a day.
+MONITOR_MAX_AGE = 24 * 60 * 60
 
 
 # ---------------------------------------------------------------
@@ -367,6 +371,37 @@ def reconcile(conn, run_id, lease_seconds=LEASE_SECONDS):
 
 
 # ---------------------------------------------------------------
+# 8. MONITOR
+# A separate check that stands in for Sentry Crons. If the job
+# never ran (like 13 October) or ran but failed (like 8 October),
+# we want an alert, not silence.
+# ---------------------------------------------------------------
+
+def check_monitor(conn, max_age=MONITOR_MAX_AGE):
+    """Return an alert message, or None if everything is fine."""
+    row = conn.execute(
+        "SELECT run_id, status, sent, waiting, finished_at FROM job_runs "
+        "ORDER BY finished_at DESC LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return f"ALERT: {JOB_NAME} has never reported"
+
+    run_id, status, sent, waiting, finished_at = row
+    if status != "success":
+        return f"ALERT: {JOB_NAME} run {run_id} failed (sent={sent}, waiting={waiting})"
+    if time.time() - finished_at > max_age:
+        hours = (time.time() - finished_at) / 3600
+        return f"ALERT: {JOB_NAME} has not succeeded for {hours:.0f} hours"
+    return None
+
+
+def print_monitor(conn):
+    alert = check_monitor(conn)
+    print(alert if alert else f"OK: {JOB_NAME} last run succeeded")
+    return alert
+
+
+# ---------------------------------------------------------------
 # COMMAND LINE
 # ---------------------------------------------------------------
 
@@ -375,6 +410,7 @@ def main():
         print("usage: python cliniccal.py check-cron <cron file>")
         print("       python cliniccal.py setup <number of invoices>")
         print("       python cliniccal.py run")
+        print("       python cliniccal.py monitor")
         sys.exit(2)
 
     command = sys.argv[1]
@@ -399,6 +435,12 @@ def main():
         conn = connect()
         create_tables(conn)
         if run_job() == "failed":
+            sys.exit(1)
+
+    if command == "monitor":
+        conn = connect()
+        create_tables(conn)
+        if print_monitor(conn):
             sys.exit(1)
 
 
