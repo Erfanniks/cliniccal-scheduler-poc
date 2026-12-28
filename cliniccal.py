@@ -7,7 +7,9 @@ Sections:
   4. Logging
   5. Job lock
   6. Invoice job (safe version and unsafe version)
+  7. Reconciliation
 """
+import os
 import sqlite3
 import sys
 import time
@@ -256,11 +258,12 @@ def count_waiting(conn):
 
 
 def run_job(db_path=DB_PATH, timeout_after=None, use_lock=True,
-            lease_seconds=LEASE_SECONDS, barrier=None):
+            lease_seconds=LEASE_SECONDS, crash_after_sending=None, barrier=None):
     """Send all ready invoices. Return "success", "failed" or "skipped".
 
-    The last two arguments are only for tests:
+    The last three arguments are only for tests:
     use_lock=False tests the claim without the lock,
+    crash_after_sending=N kills the process after the Nth email,
     barrier makes two processes start at the same moment.
     """
     run_id = new_run_id()
@@ -274,6 +277,9 @@ def run_job(db_path=DB_PATH, timeout_after=None, use_lock=True,
 
     try:
         log(run_id, "started")
+        # First fix anything an earlier run left in "sending".
+        reconcile(conn, run_id, lease_seconds)
+
         sent = 0
         while True:
             invoice_id = claim_next_invoice(conn, run_id)
@@ -286,6 +292,12 @@ def run_job(db_path=DB_PATH, timeout_after=None, use_lock=True,
                 # "sending". Reconciliation will ask the provider later.
                 log(run_id, f"provider timeout on invoice {invoice_id}, stopping")
                 break
+
+            if crash_after_sending is not None and sent + 1 == crash_after_sending:
+                # Tests only: die after the email but before marking it sent.
+                log(run_id, f"simulating crash after sending invoice {invoice_id}")
+                os._exit(1)
+
             mark_sent(conn, invoice_id)
             sent += 1
 
@@ -323,6 +335,35 @@ def run_job_unsafe(db_path=DB_PATH, barrier=None):
         send_email(conn, invoice_id)
         conn.execute("UPDATE invoices SET status = 'sent' WHERE id = ?", (invoice_id,))
     log(run_id, f"unsafe run sent {len(rows)}")
+
+
+# ---------------------------------------------------------------
+# 7. RECONCILIATION
+# After a crash or timeout, some invoices are stuck in "sending".
+# We ask the provider if each email went out, and only redo the
+# missing ones.
+# ---------------------------------------------------------------
+
+def reconcile(conn, run_id, lease_seconds=LEASE_SECONDS):
+    now = time.time()
+    # Only touch "sending" invoices whose run is no longer alive:
+    # either that run has finished (it is in job_runs), or it claimed
+    # the invoice longer ago than the lease (it probably crashed).
+    # This way we never take an invoice a live run is still sending.
+    rows = conn.execute(
+        "SELECT id FROM invoices WHERE status = 'sending' "
+        "AND (claimed_by IN (SELECT run_id FROM job_runs) OR claimed_at < ?)",
+        (now - lease_seconds,),
+    ).fetchall()
+
+    for (invoice_id,) in rows:
+        new_status = "sent" if was_sent(conn, invoice_id) else "ready"
+        conn.execute(
+            "UPDATE invoices SET status = ?, claimed_by = NULL, claimed_at = NULL "
+            "WHERE id = ? AND status = 'sending'",
+            (new_status, invoice_id),
+        )
+        log(run_id, f"reconciled invoice {invoice_id} -> {new_status}")
 
 
 # ---------------------------------------------------------------
