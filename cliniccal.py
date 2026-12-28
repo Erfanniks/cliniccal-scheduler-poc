@@ -5,6 +5,7 @@ Sections:
   2. Database
   3. Fake email provider
   4. Logging
+  5. Job lock
 """
 import sqlite3
 import sys
@@ -16,6 +17,11 @@ import uuid
 SCHEDULER_COMMAND = "schedule:run"
 
 DB_PATH = "cliniccal.db"
+JOB_NAME = "send-invoices"
+
+# How long a run may hold the lock. If a run crashes, the lock is
+# free again after this. It must be longer than a normal run.
+LEASE_SECONDS = 60
 
 
 # ---------------------------------------------------------------
@@ -169,6 +175,40 @@ def new_run_id():
 def log(run_id, message):
     # flush=True so lines show up straight away, even from child processes.
     print(f"{time.strftime('%H:%M:%S')} run={run_id} {message}", flush=True)
+
+
+# ---------------------------------------------------------------
+# 5. JOB LOCK
+# Only one run of the job may work at a time. In the real system
+# this would be a Redis lock. The lock expires, so a crashed run
+# can't block the job forever.
+# ---------------------------------------------------------------
+
+def acquire_lock(conn, run_id, lease_seconds=LEASE_SECONDS):
+    """Try to take the lock. Return True if we got it."""
+    now = time.time()
+    # Remove the lock only if it has expired (its run probably crashed).
+    conn.execute(
+        "DELETE FROM job_lock WHERE name = ? AND expires_at < ?",
+        (JOB_NAME, now),
+    )
+    try:
+        # name is the PRIMARY KEY, so if two runs INSERT at the same
+        # moment, the database lets only one of them win.
+        conn.execute(
+            "INSERT INTO job_lock (name, run_id, expires_at) VALUES (?, ?, ?)",
+            (JOB_NAME, run_id, now + lease_seconds),
+        )
+        return True
+    except sqlite3.IntegrityError:
+        return False  # another run holds the lock
+
+
+def release_lock(conn, run_id):
+    # Only delete our own lock, never another run's.
+    conn.execute(
+        "DELETE FROM job_lock WHERE name = ? AND run_id = ?", (JOB_NAME, run_id)
+    )
 
 
 # ---------------------------------------------------------------
